@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { sendChat } from "../lib/chatClient";
+import { sendChat, sendToolChat } from "../lib/chatClient";
 
 function jsonSummary(result) {
   if (!result) return null;
@@ -15,13 +15,13 @@ export default function ChatPanel() {
   const [messages, setMessages] = useState([]); // {role: 'user'|'assistant', text, raw}
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [nextOptions, setNextOptions] = useState([]); // array of strings
+
   const [version, setVersion] = useState(localStorage.getItem("fixVersion") || "4.4");
   const [showRaw, setShowRaw] = useState(false);
   const endRef = useRef(null);
 
   useEffect(() => { localStorage.setItem("fixVersion", version); }, [version]);
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, nextOptions]);
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
 
   const placeholder = useMemo(
     () => `try: "buy 100 aapl limit 187.5 id t1"`,
@@ -33,36 +33,30 @@ export default function ChatPanel() {
     if (!text) return;
     setError("");
     setLoading(true);
-    setNextOptions([]);
 
-    // Prefix a light directive so the router/LLM knows the FIX version.
-    const versioned = `[fix:${version}] ${text}`;
-
+    // Add user message to conversation
+    const userMessage = { role: "user", content: text };
     setMessages((m) => [...m, { role: "user", text }]);
 
     try {
-      const resp = await sendChat({ message: versioned, next });
+      // Build conversation history for tool-calling
+      const conversationHistory = [
+        ...messages.map(m => ({ role: m.role, content: m.text })),
+        userMessage
+      ];
 
-      // Primary assistant text: use narrator if present; else stringify fallback
-      const assistantText =
-        resp?.narration?.text ||
-        resp?.explanation ||
-        resp?.message ||
-        JSON.stringify(resp, null, 2);
+      // Use the new tool-calling endpoint
+      const resp = await sendToolChat(conversationHistory);
 
-      const resultSummary = jsonSummary(resp?.result);
-      const decoratedText = resultSummary
-        ? `${assistantText}\n\n— ${resultSummary}`
-        : assistantText;
+      // Set assistant message with plain text and optional data
+      setMessages((m) => [...m, { 
+        role: "assistant", 
+        text: resp.text, 
+        data: resp.data,
+        raw: resp 
+      }]);
 
-      setMessages((m) => [...m, { role: "assistant", text: decoratedText, raw: resp }]);
 
-      // Quick replies
-      if (Array.isArray(resp?.next) && resp.next.length) {
-        setNextOptions(resp.next);
-      } else {
-        setNextOptions([]);
-      }
     } catch (e) {
       setError(e.message || String(e));
     } finally {
@@ -113,6 +107,18 @@ export default function ChatPanel() {
               {m.role.toUpperCase()}
             </div>
             <pre className="whitespace-pre-wrap break-words text-sm">{m.text}</pre>
+            
+            {/* Show structured data if available */}
+            {m.role === "assistant" && m.data && Object.keys(m.data).length > 0 && (
+              <details className="mt-2">
+                <summary className="cursor-pointer text-xs underline">View details</summary>
+                <pre className="text-xs overflow-auto bg-gray-50 p-2 rounded">
+                  {JSON.stringify(m.data, null, 2)}
+                </pre>
+              </details>
+            )}
+            
+            {/* Show raw response if toggle is on */}
             {showRaw && m.role === "assistant" && m.raw && (
               <details className="mt-1">
                 <summary className="cursor-pointer text-xs underline">raw</summary>
@@ -124,19 +130,7 @@ export default function ChatPanel() {
         <div ref={endRef} />
       </main>
 
-      {!!nextOptions.length && (
-        <div className="flex flex-wrap gap-2">
-          {nextOptions.map((opt) => (
-            <button
-              key={opt}
-              className="px-3 py-1 border rounded hover:bg-gray-50"
-              onClick={() => doSend({ userText: opt, next: opt })}
-            >
-              {opt}
-            </button>
-          ))}
-        </div>
-      )}
+
 
       {error && (
         <div className="text-red-600 text-sm border rounded p-2 bg-red-50">{error}</div>

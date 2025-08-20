@@ -33,3 +33,25 @@ export async function sendChat({ message, next }) {
   }
   return data;
 }
+
+// Unified chat function for tool-calling endpoint
+export async function sendToolChat(messages) {
+  const base = import.meta.env.VITE_CHAT_BASE || "http://localhost:8787";
+
+  const headers = { "Content-Type": "application/json" };
+  const bearer = import.meta.env.VITE_FIX_API_TOKEN?.trim();
+  if (bearer) headers["Authorization"] = `Bearer ${bearer}`;
+
+  const res = await fetch(`${base}/chat`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ messages }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = data?.error?.message || "chat error";
+    throw new Error(msg);
+  }
+  return data;
+}

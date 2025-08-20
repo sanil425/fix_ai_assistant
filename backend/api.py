@@ -10,8 +10,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from .fix_engine import build_fix, parse_fix, validate_fix, explain_exec_report, lookup_tag, normalize_delims
-from .settings import APP_NAME, DEFAULT_FIX_VERSION, LOG_LEVEL, FixVersion, Delimiter
+from fix_engine import build_fix, parse_fix, validate_fix, explain_exec_report, lookup_tag, normalize_delims
+from settings import APP_NAME, DEFAULT_FIX_VERSION, LOG_LEVEL, FixVersion, Delimiter
 
 # Configure logging
 logging.basicConfig(level=getattr(logging, LOG_LEVEL))
