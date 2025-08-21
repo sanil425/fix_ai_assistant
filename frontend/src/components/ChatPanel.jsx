@@ -118,6 +118,13 @@ export default function ChatPanel() {
               </details>
             )}
             
+            {/* Show debug meta when DEBUG_CHAT=1 */}
+            {m.role === "assistant" && m.raw && m.raw.meta && Object.keys(m.raw.meta).length > 0 && (
+              <div style={{opacity:0.6, fontSize:12, marginTop:4}}>
+                debug: tool calls = {m.raw.meta.toolCalls?.map(t => t.name).join(", ") || "none"}
+              </div>
+            )}
+            
             {/* Show raw response if toggle is on */}
             {showRaw && m.role === "assistant" && m.raw && (
               <details className="mt-1">

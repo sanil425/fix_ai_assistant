@@ -17,13 +17,18 @@ export async function sendChat({ message, next }) {
   const bearer = import.meta.env.VITE_FIX_API_TOKEN?.trim();
   if (bearer) headers["Authorization"] = `Bearer ${bearer}`;
 
-  const body = { session_id, message };
-  if (next) body.next = next;
+  // Convert legacy format to new unified format
+  const messages = [
+    { role: "user", content: message }
+  ];
+  if (next) {
+    messages.push({ role: "user", content: next });
+  }
 
   const res = await fetch(`${base}/chat`, {
     method: "POST",
     headers,
-    body: JSON.stringify(body),
+    body: JSON.stringify({ messages }),
   });
 
   const data = await res.json().catch(() => ({}));
