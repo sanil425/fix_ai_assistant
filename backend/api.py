@@ -107,10 +107,15 @@ async def log_requests(request: Request, call_next):
     
     return response
 
-# Health check endpoint
+# Health check endpoints
 @app.get("/healthz")
 async def health():
     """Health check endpoint."""
+    return {"ok": True}
+
+@app.get("/health")
+async def health_alt():
+    """Alternative health check endpoint."""
     return {"ok": True}
 
 # FIX build endpoint

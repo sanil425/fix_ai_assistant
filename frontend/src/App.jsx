@@ -78,14 +78,8 @@ export default function App() {
       const versioned = `[fix:${version}] ${text}`;
       const resp = await sendChat({ message: versioned });
 
-      const main = resp?.narration?.text || resp?.explanation || resp?.message || JSON.stringify(resp, null, 2);
-      
-      const badgeParts = [];
-      if (resp?.result?.type) badgeParts.push(`type=${resp.result.type}`);
-      if (typeof resp?.result?.valid === "boolean") badgeParts.push(`valid=${resp.result.valid}`);
-      const badge = badgeParts.length ? `\n\n— ${badgeParts.join(" · ")}` : "";
-      
-      const reply = `${main}${badge}`;
+      // New MVP format: resp.text contains the plain English response
+      const reply = resp?.text || "No response received";
       
       setChats(prevChats => prevChats.map(c => 
         c.id === currentId 

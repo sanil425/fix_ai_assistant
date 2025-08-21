@@ -1,171 +1,187 @@
-#!/usr/bin/env node
-
 /**
- * Chat service HTTP server
- * Exposes POST /chat endpoint using existing chat modules
+ * LLM-First MVP: Single-pass tool-calling chat server
+ * Frontend POSTs to /chat with {message}, gets plain text back
  */
 
-// MUST be first so process.env is ready for all subsequent imports
-import "./boot/env.js";
 import express from 'express';
 import cors from 'cors';
-import { runToolChat, llmDebug } from './llm_chat.js';
+import OpenAI from 'openai';
+import { tools } from './tools.js';
+import * as fixEngine from './call_fix_engine.js';
+import 'dotenv/config';
 
 const app = express();
-const PORT = process.env.CHAT_PORT || 8787;
+const PORT = process.env.PORT || 3001;
 
-function toStr(x) {
-  if (x == null) return "";
-  if (typeof x === "string") return x;
-  if (typeof x === "number" || typeof x === "boolean") return String(x);
-  if (typeof x === "object") {
-    if (typeof x.content === "string") return x.content;
-    if (typeof x.text === "string") return x.text;
-    if (typeof x.message === "string") return x.message;
-    if (x.content && typeof x.content.text === "string") return x.content.text;
-    try { return JSON.stringify(x); } catch { return ""; }
-  }
-  return "";
-}
+// Initialize OpenAI client
+const openai = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY
+});
 
-function normalizeMessages(raw = []) {
-  console.log("normalizeMessages input:", JSON.stringify(raw));
-  const out = [];
-  for (const m of raw) {
-    console.log("processing message:", JSON.stringify(m));
-    const role = ["system","user","assistant"].includes(m?.role) ? m.role :
-                 (["user","assistant"].includes(m?.author) ? m.author : undefined);
-    console.log("role:", role);
-    const content = toStr(m?.content ?? m?.text ?? m?.message);
-    console.log("content:", content);
-    if (!role || !content?.trim()) {
-      console.log("skipping message - no role or content");
-      continue;
-    }
-    out.push({ role, content: content.trim() });
-  }
-  console.log("normalizeMessages output:", JSON.stringify(out));
-  return out.slice(-10);
-}
-
-
-
-// CORS configuration - allow frontend origin or all origins
-// TODO: Tighten CORS for production by setting FRONTEND_ORIGIN
+// CORS configuration
 const corsOptions = {
-    origin: process.env.FRONTEND_ORIGIN || '*',
-    methods: ['GET', 'POST'],
-    allowedHeaders: ['Content-Type', 'Authorization']
+  origin: process.env.FRONTEND_ORIGIN || '*',
+  methods: ['GET', 'POST'],
+  allowedHeaders: ['Content-Type', 'Authorization']
 };
 
 app.use(cors(corsOptions));
-
-// JSON body parsing with 200kb limit
 app.use(express.json({ limit: '200kb' }));
 
 // Request logging middleware
 app.use((req, res, next) => {
-    const start = Date.now();
-    res.on('finish', () => {
-        const duration = Date.now() - start;
-        console.log(`${req.method} ${req.path} ${res.statusCode} ${duration}ms`);
-    });
-    next();
+  const start = Date.now();
+  res.on('finish', () => {
+    const duration = Date.now() - start;
+    console.log(`${req.method} ${req.path} ${res.statusCode} ${duration}ms`);
+  });
+  next();
 });
 
-/**
- * Generate a simple session ID (timestamp + random)
- * @returns {string} Session ID
- */
-// Simple session ID generator for legacy format support
-function generateSessionId() {
-    return `sess_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-}
-
-// Legacy processChatMessage function removed - now using unified tool-calling
-
-// health
-app.get("/healthz", (_, res) => res.status(200).send("ok"));
-
-// echo to verify frontend payload shape
-app.post("/echo", (req, res) => {
-  res.set("X-Chat-Handler", "echo");
-  res.json({ received: req.body });
+// Root route
+app.get("/", (req, res) => {
+  res.json({ ok: true, msg: "Chat server running" });
 });
 
-// --- unified tool-calling chat ---
+// Health check
+app.get("/health", (_, res) => {
+  res.json({ ok: true });
+});
+
+// Main chat endpoint - LLM-first single-pass
 app.post("/chat", async (req, res) => {
   try {
-    // Handle both legacy format { message: "..." } and new format { messages: [...] }
-    let messages = req.body?.messages || [];
-    if (!Array.isArray(messages) && req.body?.message) {
-      // Legacy format: convert to new format
-      messages = [{ role: "user", content: req.body.message }];
-    }
+    const { message } = req.body;
     
-    console.log("[/chat] input messages:", JSON.stringify(messages));
-    const normalizedMessages = normalizeMessages(messages);
-    console.log("[/chat] normalized messages:", JSON.stringify(normalizedMessages));
-    
-    if (!normalizedMessages.length) {
-      res.set("X-Chat-Handler", "tool-calling");
-      return res.json({ text: "I didn't receive a valid message.", data: { error: "empty_messages" } });
+    if (!message || typeof message !== 'string') {
+      return res.status(400).json({ 
+        text: "Please provide a message to continue." 
+      });
     }
-    const out = await runToolChat(normalizedMessages);
 
-    // visible proof in Network tab
-    res.set("X-Chat-Handler", "tool-calling");
-    res.set("X-Tool-Calls", String(llmDebug.lastToolCalls.length));
-    res.set("X-Model", String(llmDebug.lastModel || ""));
+    console.log(`[/chat] Processing: "${message}"`);
 
-    const DEBUG = process.env.DEBUG_CHAT === "1";
-    return res.json({
-      text: typeof out.text === "string" ? out.text : "Here's what I found.",
-      data: out.data || null,
-      meta: DEBUG ? {
-        toolCalls: llmDebug.lastToolCalls,
-        messagesWindow: llmDebug.lastMessagesWindow,
-        model: llmDebug.lastModel
-      } : undefined
+    // Create the initial messages array
+    const messages = [
+      {
+        role: "system",
+        content: `You are a FIX trading assistant. Single-pass, tool-first.
+Goals:
+- Choose tools when useful (parse_fix, build_fix, validate_fix, lookup_tag, explain_exec_report).
+- If inputs are missing for a tool (e.g., price for limit), ask ONE clarifying question.
+- If a tool fails, briefly explain and ask for the minimum next input.
+- Final output to the user must be plain English, no JSON, no code fences unless showing FIX string.
+- Be concise and domain-correct. Do not invent fields.
+
+Formatting:
+- For FIX strings, show them in a single inline code block when helpful.
+- Otherwise, keep answers to 2–6 short sentences.`
+      },
+      {
+        role: "user",
+        content: message
+      }
+    ];
+
+    // Make the initial LLM call with tools
+    const completion = await openai.chat.completions.create({
+      model: process.env.OPENAI_MODEL || "gpt-4o-mini",
+      messages,
+      tools,
+      tool_choice: "auto"
     });
-  } catch (err) {
-    console.error("[/chat] error", String(err?.message || err));
-    res.set("X-Chat-Handler", "tool-calling");
-    return res.json({
-      text: "I hit an error calling the model/tools.",
-      data: { error: String(err?.message || err) }
+
+    const responseMessage = completion.choices[0].message;
+    
+    // If no tools were called, return the response directly
+    if (!responseMessage.tool_calls || responseMessage.tool_calls.length === 0) {
+      return res.json({ text: responseMessage.content });
+    }
+
+    // Execute tool calls and collect results
+    const toolResults = [];
+    
+    for (const toolCall of responseMessage.tool_calls) {
+      try {
+        const functionName = toolCall.function.name;
+        const functionArgs = JSON.parse(toolCall.function.arguments);
+        
+        console.log(`[/chat] Executing tool: ${functionName}`, functionArgs);
+        
+        let result;
+        
+        switch (functionName) {
+          case 'lookup_tag':
+            result = await fixEngine.lookupTag(functionArgs.tag);
+            break;
+          case 'parse_fix':
+            result = await fixEngine.parseFix(functionArgs.raw_fix);
+            break;
+          case 'validate_fix':
+            result = await fixEngine.validateFix(functionArgs.raw_fix);
+            break;
+          case 'build_fix':
+            result = await fixEngine.buildFix(functionArgs);
+            break;
+          case 'explain_exec_report':
+            result = await fixEngine.explainExecReport(functionArgs.raw_fix);
+            break;
+          default:
+            throw new Error(`Unknown tool: ${functionName}`);
+        }
+        
+        toolResults.push({
+          tool_call_id: toolCall.id,
+          role: "tool",
+          content: JSON.stringify(result)
+        });
+        
+      } catch (error) {
+        console.error(`[/chat] Tool execution failed:`, error);
+        
+        // Add error result to let LLM handle it gracefully
+        toolResults.push({
+          tool_call_id: toolCall.id,
+          role: "tool",
+          content: JSON.stringify({ 
+            error: `Tool execution failed: ${error.message}` 
+          })
+        });
+      }
+    }
+
+    // Add tool results to messages and get final response
+    const finalMessages = [
+      ...messages,
+      responseMessage,
+      ...toolResults
+    ];
+
+    const finalCompletion = await openai.chat.completions.create({
+      model: process.env.OPENAI_MODEL || "gpt-4o-mini",
+      messages: finalMessages
+    });
+
+    const finalText = finalCompletion.choices[0].message.content;
+    
+    console.log(`[/chat] Final response: "${finalText}"`);
+    
+    // Return only the plain text to the frontend
+    res.json({ text: finalText });
+
+  } catch (error) {
+    console.error("[/chat] Error:", error);
+    
+    // Return a user-friendly error message
+    res.status(500).json({ 
+      text: "Sorry, I hit an error. Try again in a moment." 
     });
   }
 });
 
-
-
-// 404 handler
-app.use('*', (req, res) => {
-    res.status(404).json({
-        error: {
-            code: 'NOT_FOUND',
-            message: 'Endpoint not found'
-        }
-    });
-});
-
-// Global error handler
-app.use((error, req, res, next) => {
-    console.error('Unhandled error:', error.message);
-    
-    res.status(500).json({
-        error: {
-            code: 'INTERNAL_ERROR',
-            message: 'An unexpected error occurred'
-        }
-    });
-});
-
 // Start server
 app.listen(PORT, () => {
-    console.log(`🚀 Chat service running on port ${PORT}`);
-    console.log(`🔍 LLM Mode: ${process.env.LLM_MODE || 'off'}`);
-    console.log(`🌐 CORS Origin: ${process.env.FRONTEND_ORIGIN || '*'}`);
-    console.log(`📊 Health check: http://localhost:${PORT}/healthz`);
+  console.log(`🚀 LLM-First MVP chat server running on port ${PORT}`);
+  console.log(`📊 Health check: http://localhost:${PORT}/health`);
+  console.log(`🔧 FIX Engine URL: ${process.env.FIX_ENGINE_URL || 'http://localhost:8000'}`);
 });
